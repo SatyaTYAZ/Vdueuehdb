@@ -46,6 +46,9 @@ jobs:
           ORIENTATION=$(jq -r '.orientation // "unspecified"' work/studio.json 2>/dev/null || echo "unspecified")
           HW_ACCEL=$(jq -r 'if .hardwareAccel == false then "false" else "true" end' work/studio.json 2>/dev/null || echo "true")
           ABIS=$(jq -r '(.abis // ["arm64-v8a"]) | join(",")' work/studio.json 2>/dev/null || echo "arm64-v8a")
+          CLEARTEXT=$(jq -r 'if .cleartextTraffic == true then "true" else "false" end' work/studio.json 2>/dev/null || echo "false")
+          APP_THEME=$(jq -r '.theme // "@android:style/Theme.DeviceDefault.NoActionBar"' work/studio.json 2>/dev/null || echo "@android:style/Theme.DeviceDefault.NoActionBar")
+          PERMISSIONS=$(jq -r '(.permissions // []) | join(",")' work/studio.json 2>/dev/null || echo "")
 
           BUILD_TYPE="${{ inputs.build_type }}"
           if [ -z "$BUILD_TYPE" ]; then
@@ -89,6 +92,9 @@ jobs:
             echo "ORIENTATION=$ORIENTATION"
             echo "HW_ACCEL=$HW_ACCEL"
             echo "ABIS=$ABIS"
+            echo "CLEARTEXT=$CLEARTEXT"
+            echo "APP_THEME=$APP_THEME"
+            echo "PERMISSIONS=$PERMISSIONS"
             echo "BUILD_TYPE=$BUILD_TYPE"
             echo "HAS_GRADLE=$HAS_GRADLE"
             echo "HAS_JAVA=$HAS_JAVA"
@@ -131,19 +137,29 @@ jobs:
           TASK="assembleDebug"
           SIGN_ARGS=""
 
-          if [ "$BUILD_TYPE" = "release" ]; then
-            TASK="assembleRelease"
-            if [ -n "$KEYSTORE_B64" ]; then
-              KS_PATH="$PWD/studio-release.keystore"
-              echo "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
-              SIGN_ARGS="-Pandroid.injected.signing.store.file=$KS_PATH \
-                -Pandroid.injected.signing.store.password=${KEYSTORE_PASS:-android} \
-                -Pandroid.injected.signing.key.alias=${KEY_ALIAS:-androiddebugkey} \
-                -Pandroid.injected.signing.key.password=${KEY_PASS:-android}"
-              echo "=== Release signing menggunakan STUDIO_KEYSTORE_B64 ==="
-            else
-              echo "::warning::STUDIO_KEYSTORE_B64 tidak diset — APK release bisa unsigned jika build.gradle belum mengatur signingConfigs."
-            fi
+          [ "$BUILD_TYPE" = "release" ] && TASK="assembleRelease"
+          KS_PATH="$PWD/studio-signing.jks"
+          KS_URL_DEFAULT="https://files.catbox.moe/z6qwcg.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            S_PASS="${KEYSTORE_PASS:-android}"
+            S_ALIAS="${KEY_ALIAS:-androiddebugkey}"
+            S_KPASS="${KEY_PASS:-android}"
+            echo "=== Signing Gradle menggunakan STUDIO_KEYSTORE_B64 ==="
+          elif curl -fsSL --retry 2 --max-time 30 "$KS_URL_DEFAULT" -o "$KS_PATH"; then
+            S_PASS="free"
+            S_ALIAS="Eternalsfreekeystore"
+            S_KPASS="free"
+            echo "=== Signing Gradle menggunakan default Studio keystore (anti bentrok update) ==="
+          else
+            echo "::warning::Gagal mengunduh keystore default dari catbox.moe — fallback signing Gradle bawaan"
+            KS_PATH=""
+          fi
+          if [ -n "$KS_PATH" ]; then
+            SIGN_ARGS="-Pandroid.injected.signing.store.file=$KS_PATH \
+              -Pandroid.injected.signing.store.password=$S_PASS \
+              -Pandroid.injected.signing.key.alias=$S_ALIAS \
+              -Pandroid.injected.signing.key.password=$S_KPASS"
           fi
 
           if [ -f icon.png ]; then
@@ -470,18 +486,28 @@ jobs:
             if [ "$ORIENTATION" != "unspecified" ] && [ -n "$ORIENTATION" ]; then
               ORIENT_ATTR="android:screenOrientation=\"$ORIENTATION\""
             fi
+            PERM_XML=""
+            if [ -n "$PERMISSIONS" ]; then
+              IFS=',' read -ra P_ARR <<< "$PERMISSIONS"
+              for p in "${P_ARR[@]}"; do
+                p=$(echo "$p" | xargs)
+                [ -n "$p" ] && PERM_XML="${PERM_XML}    <uses-permission android:name=\"${p}\" />"$'\n'
+              done
+            fi
+            [ -z "$APP_THEME" ] && APP_THEME="@android:style/Theme.DeviceDefault.NoActionBar"
             cat > apk_work/AndroidManifest.xml << EOF
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="$PKG"
               android:versionCode="$VER_CODE"
               android:versionName="$VER_NAME">
               <uses-sdk android:minSdkVersion="$MIN_SDK" android:targetSdkVersion="$TARGET_SDK" />
-              <application
+          ${PERM_XML}    <application
                   android:label="$XML_NAME"
                   $ICON_ATTR
                   android:hardwareAccelerated="$HW_ACCEL"
+                  android:usesCleartextTraffic="$CLEARTEXT"
                   android:extractNativeLibs="true"
-                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  android:theme="$APP_THEME">
                   <activity
                       android:name="$MAIN_ACTIVITY"
                       $ORIENT_ATTR
@@ -623,13 +649,22 @@ jobs:
           fi
           "$BUILD_TOOLS/zipalign" -p -f 4 unsigned.apk aligned.apk
 
+          KS_URL_DEFAULT="https://files.catbox.moe/z6qwcg.jks"
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > studio.keystore
             KS_FILE="studio.keystore"
             KS_PASS="${KEYSTORE_PASS:-android}"
             K_ALIAS="${KEY_ALIAS:-androiddebugkey}"
             K_PASS="${KEY_PASS:-android}"
+            echo "=== Signing Hybrid menggunakan STUDIO_KEYSTORE_B64 ==="
+          elif curl -fsSL --retry 2 --max-time 30 "$KS_URL_DEFAULT" -o studio.jks; then
+            KS_FILE="studio.jks"
+            KS_PASS="free"
+            K_ALIAS="Eternalsfreekeystore"
+            K_PASS="free"
+            echo "=== Signing Hybrid menggunakan default Studio keystore (anti bentrok update) ==="
           else
+            echo "::warning::Gagal mengunduh keystore default dari catbox.moe — fallback debug.keystore sementara"
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey \
               -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=StudioApps,O=ETR,C=ID" > /dev/null 2>&1
