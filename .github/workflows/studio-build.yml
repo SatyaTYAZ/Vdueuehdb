@@ -8,8 +8,9 @@ on:
         required: true
         type: string
       lang:
-        description: "Bahasa project (c, cpp, cs)"
-        required: true
+        description: "Mode build (auto, java, kotlin, c, cpp, cs)"
+        required: false
+        default: "auto"
         type: string
 
 jobs:
@@ -19,112 +20,198 @@ jobs:
       - name: Checkout branch build
         uses: actions/checkout@v4
 
-      - name: Ekstrak project lokal
+      - name: Ekstrak project & deteksi bahasa otomatis
         run: |
+          set -e
           mkdir -p work out
           unzip -o payload/project.zip -d work
           find work -exec touch {} +
-          echo "=== Struktur Project ==="
-          find work -maxdepth 3 -type f
-          APP_NAME=$(jq -r '.name // "StudioApp"' work/studio.json)
-          APP_PKG=$(jq -r '.package // "com.etr.studioapp"' work/studio.json)
-          echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
-          echo "APP_PKG=$APP_PKG" >> "$GITHUB_ENV"
-          echo "Nama App: $APP_NAME | Package: $APP_PKG"
 
-      - name: Setup Android NDK & Build-Tools (C/C++)
-        if: inputs.lang == 'c' || inputs.lang == 'cpp'
+          echo "=== Struktur Project ==="
+          find work -maxdepth 4 -type f | sort
+
+          APP_NAME=$(jq -r '.name // "StudioApp"' work/studio.json 2>/dev/null || echo "StudioApp")
+          APP_PKG=$(jq -r '.package // "com.etr.studioapp"' work/studio.json 2>/dev/null || echo "com.etr.studioapp")
+          VER_CODE=$(jq -r '.versionCode // 1' work/studio.json 2>/dev/null || echo "1")
+          VER_NAME=$(jq -r '.versionName // "1.0"' work/studio.json 2>/dev/null || echo "1.0")
+          MIN_SDK=$(jq -r '.minSdk // 24' work/studio.json 2>/dev/null || echo "24")
+          TARGET_SDK=$(jq -r '.targetSdk // 34' work/studio.json 2>/dev/null || echo "34")
+          NATIVE_MODE=$(jq -r '.nativeMode // "auto"' work/studio.json 2>/dev/null || echo "auto")
+          MAIN_ACTIVITY=$(jq -r '.mainActivity // ".MainActivity"' work/studio.json 2>/dev/null || echo ".MainActivity")
+
+          HAS_JAVA=$(find work -name "*.java" | grep -q . && echo "true" || echo "false")
+          HAS_KT=$(find work -name "*.kt" | grep -q . && echo "true" || echo "false")
+          HAS_C=$(find work -name "*.c" | grep -q . && echo "true" || echo "false")
+          HAS_CPP=$(find work \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" \) | grep -q . && echo "true" || echo "false")
+          HAS_CS=$(find work \( -name "*.cs" -o -name "*.csproj" \) | grep -q . && echo "true" || echo "false")
+          HAS_CMAKE=$([ -f work/CMakeLists.txt ] && echo "true" || echo "false")
+          HAS_JNI=$(grep -rnE "JNI_OnLoad|JNIEXPORT|Java_[A-Za-z0-9_]+" work --include="*.c" --include="*.cpp" --include="*.cc" --include="*.h" --include="*.hpp" >/dev/null 2>&1 && echo "true" || echo "false")
+
+          BUILD_ANDROID="false"
+          if [ "$HAS_JAVA" = "true" ] || [ "$HAS_KT" = "true" ] || [ "$HAS_C" = "true" ] || [ "$HAS_CPP" = "true" ]; then
+            BUILD_ANDROID="true"
+          fi
+
+          if [ "$BUILD_ANDROID" = "false" ] && [ "$HAS_CS" = "false" ]; then
+            echo "::error::Project Empty — belum ada file kode (.java, .kt, .c, .cpp, .cs) untuk di-build."
+            exit 1
+          fi
+
+          {
+            echo "APP_NAME=$APP_NAME"
+            echo "APP_PKG=$APP_PKG"
+            echo "VER_CODE=$VER_CODE"
+            echo "VER_NAME=$VER_NAME"
+            echo "MIN_SDK=$MIN_SDK"
+            echo "TARGET_SDK=$TARGET_SDK"
+            echo "NATIVE_MODE=$NATIVE_MODE"
+            echo "MAIN_ACTIVITY=$MAIN_ACTIVITY"
+            echo "HAS_JAVA=$HAS_JAVA"
+            echo "HAS_KT=$HAS_KT"
+            echo "HAS_C=$HAS_C"
+            echo "HAS_CPP=$HAS_CPP"
+            echo "HAS_CS=$HAS_CS"
+            echo "HAS_CMAKE=$HAS_CMAKE"
+            echo "HAS_JNI=$HAS_JNI"
+            echo "BUILD_ANDROID=$BUILD_ANDROID"
+          } >> "$GITHUB_ENV"
+
+          echo "=== Deteksi Bahasa ==="
+          echo "Java=$HAS_JAVA | Kotlin=$HAS_KT | C=$HAS_C | C++=$HAS_CPP | C#=$HAS_CS | JNI=$HAS_JNI | NativeMode=$NATIVE_MODE"
+
+      - name: Cache Kotlin Compiler
+        if: env.HAS_KT == 'true'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/kotlinc_cache
+          key: kotlinc-1.9.24
+
+      - name: Setup Android SDK, Build-Tools & NDK (Hybrid Android)
+        if: env.BUILD_ANDROID == 'true'
         run: |
           set -e
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          echo "Menggunakan Android SDK: $SDK_ROOT"
           yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK=$SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
-          echo "BUILD_TOOLS=$SDK_ROOT/build-tools/34.0.0" >> "$GITHUB_ENV"
-          echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar" >> "$GITHUB_ENV"
+
+          PKGS="platforms;android-34 build-tools;34.0.0"
+          if [ "$HAS_C" = "true" ] || [ "$HAS_CPP" = "true" ]; then
+            PKGS="$PKGS ndk;26.3.11579264"
+          fi
+          "$SDKMANAGER" $PKGS
+
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_NDK=$SDK_ROOT/ndk/26.3.11579264"
+            echo "BUILD_TOOLS=$SDK_ROOT/build-tools/34.0.0"
+            echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Kotlin Compiler (kotlinc)
+        if: env.HAS_KT == 'true'
+        run: |
+          set -e
+          mkdir -p /tmp/kotlinc_cache
+          if [ ! -f /tmp/kotlinc_cache/kotlinc/bin/kotlinc ]; then
+            curl -sL "https://github.com/JetBrains/kotlin/releases/download/v1.9.24/kotlin-compiler-1.9.24.zip" -o /tmp/kotlinc.zip
+            unzip -qo /tmp/kotlinc.zip -d /tmp/kotlinc_cache
+            rm -f /tmp/kotlinc.zip
+          fi
+          echo "/tmp/kotlinc_cache/kotlinc/bin" >> "$GITHUB_PATH"
+          echo "KOTLIN_STDLIB=/tmp/kotlinc_cache/kotlinc/lib/kotlin-stdlib.jar" >> "$GITHUB_ENV"
 
       - name: Setup .NET 8 (C#)
-        if: inputs.lang == 'cs'
+        if: env.HAS_CS == 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
 
-      - name: Compile C (Host Smoke Test + Android ARM64)
-        if: inputs.lang == 'c'
+      - name: Compile Native C/C++ (Rekursif + Auto JNI/Exec)
+        if: env.HAS_C == 'true' || env.HAS_CPP == 'true'
         run: |
           set -e
-          cd work
-          if [ -f CMakeLists.txt ]; then
-            cmake -S . -B build_host -DCMAKE_VERBOSE_MAKEFILE=ON
-            cmake --build build_host --verbose
-          else
-            gcc -v -Wall -Wextra -Iinclude src/*.c -o host_bin
+          mkdir -p apk_work/lib/arm64-v8a
+          CC_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${MIN_SDK}-clang"
+          CXX_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${MIN_SDK}-clang++"
+
+          C_FILES=$(find work -name "*.c" | sort)
+          CPP_FILES=$(find work \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" \) | sort)
+
+          INC_FLAGS=""
+          for d in $(find work -type d \( -name "include" -o -name "inc" -o -name "src" -o -name "jni" -o -name "cpp" \)); do
+            INC_FLAGS="$INC_FLAGS -I$d"
+          done
+
+          MODE="$NATIVE_MODE"
+          if [ "$MODE" = "auto" ]; then
+            if [ "$HAS_JNI" = "true" ]; then
+              MODE="jni"
+            else
+              MODE="exec"
+            fi
           fi
-          echo "=== Output Smoke Test ==="
-          if [ -f build_host/app_bin ]; then ./build_host/app_bin || true
-          elif [ -f host_bin ]; then ./host_bin || true; fi
+          echo "NATIVE_EFFECTIVE_MODE=$MODE" >> "$GITHUB_ENV"
+          echo "=== Mode Native: $MODE ==="
 
-          CC_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
-          INC_FLAG=""
-          [ -d include ] && INC_FLAG="-Iinclude"
-          mkdir -p ../apk_work/lib/arm64-v8a
-          "$CC_ANDROID" -O2 -fPIE -pie -Wall $INC_FLAG src/*.c -o ../apk_work/lib/arm64-v8a/libappbin.so
-          echo "=== Android Binary Ready ==="
-          ls -lh ../apk_work/lib/arm64-v8a/libappbin.so
-
-      - name: Compile C++ (Host Smoke Test + Android ARM64)
-        if: inputs.lang == 'cpp'
-        run: |
-          set -e
-          cd work
-          if [ -f CMakeLists.txt ]; then
-            cmake -S . -B build_host -DCMAKE_VERBOSE_MAKEFILE=ON
-            cmake --build build_host --verbose
+          if [ "$MODE" = "jni" ]; then
+            OUT_SO="apk_work/lib/arm64-v8a/libappnative.so"
+            if [ -n "$CPP_FILES" ]; then
+              $CXX_ANDROID -O2 -std=c++17 -fPIC -shared -static-libstdc++ -Wall $INC_FLAGS $C_FILES $CPP_FILES -llog -landroid -o "$OUT_SO"
+            else
+              $CC_ANDROID -O2 -fPIC -shared -Wall $INC_FLAGS $C_FILES -llog -landroid -o "$OUT_SO"
+            fi
           else
-            g++ -v -std=c++17 -Wall -Wextra src/*.cpp -o host_bin
+            if [ "$HAS_CMAKE" = "true" ]; then
+              (cd work && cmake -S . -B build_host && cmake --build build_host) || true
+              if [ -f work/build_host/app_bin ]; then
+                echo "=== Host Smoke Test ==="
+                ./work/build_host/app_bin || true
+              fi
+            fi
+            OUT_SO="apk_work/lib/arm64-v8a/libappbin.so"
+            if [ -n "$CPP_FILES" ]; then
+              $CXX_ANDROID -O2 -std=c++17 -fPIE -pie -static-libstdc++ -Wall $INC_FLAGS $C_FILES $CPP_FILES -llog -o "$OUT_SO"
+            else
+              $CC_ANDROID -O2 -fPIE -pie -Wall $INC_FLAGS $C_FILES -llog -o "$OUT_SO"
+            fi
           fi
-          echo "=== Output Smoke Test ==="
-          if [ -f build_host/app_bin ]; then ./build_host/app_bin || true
-          elif [ -f host_bin ]; then ./host_bin || true; fi
+          ls -lh apk_work/lib/arm64-v8a/
 
-          CXX_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
-          INC_FLAG=""
-          [ -d include ] && INC_FLAG="-Iinclude"
-          mkdir -p ../apk_work/lib/arm64-v8a
-          "$CXX_ANDROID" -O2 -std=c++17 -fPIE -pie -static-libstdc++ -Wall $INC_FLAG src/*.cpp -o ../apk_work/lib/arm64-v8a/libappbin.so
-          echo "=== Android Binary Ready ==="
-          ls -lh ../apk_work/lib/arm64-v8a/libappbin.so
-
-      - name: Package & Sign APK Android (C/C++)
-        if: inputs.lang == 'c' || inputs.lang == 'cpp'
+      - name: Compile Hybrid Kotlin + Java + Package & Sign APK
+        if: env.BUILD_ANDROID == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.STUDIO_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.STUDIO_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.STUDIO_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.STUDIO_KEY_PASS }}
         run: |
           set -e
           PKG="$APP_PKG"
           PKG_DIR=$(echo "$PKG" | tr '.' '/')
-          NAME="$APP_NAME"
-          SAFE_NAME=$(echo "$NAME" | tr -cd '[:alnum:]_-')
+          SAFE_NAME=$(echo "$APP_NAME" | tr -cd '[:alnum:]_-')
           [ -z "$SAFE_NAME" ] && SAFE_NAME="StudioApp"
 
           XML_NAME=$(python3 -c 'import os, html; print(html.escape(os.environ.get("APP_NAME","StudioApp"), quote=True))')
           JAVA_NAME=$(python3 -c 'import os, json; print(json.dumps(os.environ.get("APP_NAME","StudioApp"))[1:-1])')
 
-          mkdir -p "apk_work/src/$PKG_DIR" apk_work/classes apk_work/dex apk_work/res/values
+          mkdir -p apk_work/classes apk_work/dex apk_work/gen "apk_work/src/$PKG_DIR"
 
-          cat > apk_work/AndroidManifest.xml << EOF
+          if [ -f work/AndroidManifest.xml ]; then
+            echo "Menggunakan AndroidManifest.xml milik project"
+            cp work/AndroidManifest.xml apk_work/AndroidManifest.xml
+          else
+            cat > apk_work/AndroidManifest.xml << EOF
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="$PKG"
-              android:versionCode="1"
-              android:versionName="1.0">
-              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+              android:versionCode="$VER_CODE"
+              android:versionName="$VER_NAME">
+              <uses-sdk android:minSdkVersion="$MIN_SDK" android:targetSdkVersion="$TARGET_SDK" />
               <application
                   android:label="$XML_NAME"
                   android:extractNativeLibs="true"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <activity
-                      android:name=".MainActivity"
+                      android:name="$MAIN_ACTIVITY"
                       android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -134,8 +221,48 @@ jobs:
               </application>
           </manifest>
           EOF
+          fi
 
-          cat > "apk_work/src/$PKG_DIR/MainActivity.java" << EOF
+          RES_ARGS=""
+          if [ -d work/res ] && find work/res -type f | grep -q .; then
+            "$BUILD_TOOLS/aapt2" compile --dir work/res -o apk_work/res.zip
+            RES_ARGS="apk_work/res.zip"
+          fi
+
+          ASSET_ARGS=""
+          if [ -d work/assets ] && find work/assets -type f | grep -q .; then
+            ASSET_ARGS="-A work/assets"
+          fi
+
+          "$BUILD_TOOLS/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest apk_work/AndroidManifest.xml \
+            --java apk_work/gen \
+            -o apk_work/unsigned.apk \
+            --auto-add-overlay \
+            $ASSET_ARGS \
+            $RES_ARGS
+
+          CP="$ANDROID_JAR"
+          EXTRA_JARS=""
+          if [ -d work/libs ]; then
+            for j in $(find work/libs -name "*.jar"); do
+              CP="$CP:$j"
+              EXTRA_JARS="$EXTRA_JARS $j"
+            done
+          fi
+          if [ "$HAS_KT" = "true" ] && [ -n "$KOTLIN_STDLIB" ]; then
+            CP="$CP:$KOTLIN_STDLIB"
+            EXTRA_JARS="$EXTRA_JARS $KOTLIN_STDLIB"
+          fi
+
+          JAVA_FILES=$(find work -name "*.java" | sort)
+          KT_FILES=$(find work -name "*.kt" | sort)
+          GEN_JAVA=$(find apk_work/gen -name "*.java" 2>/dev/null | sort || true)
+
+          if [ -z "$JAVA_FILES" ] && [ -z "$KT_FILES" ]; then
+            echo "Tidak ada file Java/Kotlin user — membuat MainActivity wrapper otomatis"
+            cat > "apk_work/src/$PKG_DIR/MainActivity.java" << EOF
           package $PKG;
           import android.app.Activity;
           import android.graphics.Color;
@@ -164,7 +291,6 @@ jobs:
                   tv.setText("Menjalankan $JAVA_NAME...\\n");
                   sv.addView(tv);
                   setContentView(sv);
-
                   new Thread(this).start();
               }
 
@@ -182,9 +308,7 @@ jobs:
                       Process p = pb.start();
                       BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
                       String line;
-                      while ((line = br.readLine()) != null) {
-                          out.append(line).append("\\n");
-                      }
+                      while ((line = br.readLine()) != null) out.append(line).append("\\n");
                       int code = p.waitFor();
                       out.append("\\n[Exit code: ").append(code).append("]");
                   } catch (Exception e) {
@@ -196,38 +320,74 @@ jobs:
               }
           }
           EOF
+            JAVA_FILES="apk_work/src/$PKG_DIR/MainActivity.java"
+          fi
 
-          javac -source 8 -target 8 -bootclasspath "$ANDROID_JAR" -d apk_work/classes "apk_work/src/$PKG_DIR/MainActivity.java"
-          "$BUILD_TOOLS/d8" --min-api 24 --lib "$ANDROID_JAR" --output apk_work/dex $(find apk_work/classes -name "*.class")
-          "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest apk_work/AndroidManifest.xml -o apk_work/unsigned.apk --auto-add-overlay
+          if [ -n "$KT_FILES" ]; then
+            echo "=== Compile Kotlin ==="
+            kotlinc -cp "$CP" -jvm-target 1.8 -d apk_work/classes $KT_FILES $JAVA_FILES $GEN_JAVA
+          fi
+
+          ALL_JAVA=$(echo "$JAVA_FILES $GEN_JAVA" | xargs)
+          if [ -n "$ALL_JAVA" ]; then
+            echo "=== Compile Java ==="
+            javac -source 8 -target 8 -cp "$CP:apk_work/classes" -d apk_work/classes $ALL_JAVA
+          fi
+
+          echo "=== Konversi DEX (d8) ==="
+          CLASS_FILES=$(find apk_work/classes -name "*.class")
+          "$BUILD_TOOLS/d8" --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output apk_work/dex $CLASS_FILES $EXTRA_JARS
 
           cd apk_work
-          cp dex/classes.dex .
-          zip -u unsigned.apk classes.dex
-          zip -0 -u unsigned.apk lib/arm64-v8a/libappbin.so
+          cp dex/classes*.dex .
+          zip -u unsigned.apk classes*.dex
+          if [ -d lib ] && find lib -name "*.so" | grep -q .; then
+            zip -0 -u unsigned.apk $(find lib -name "*.so")
+          fi
           "$BUILD_TOOLS/zipalign" -p -f 4 unsigned.apk aligned.apk
 
-          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey \
-            -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=StudioApps,O=ETR,C=ID" > /dev/null 2>&1
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "Menggunakan keystore konsisten dari GitHub Secrets"
+            echo "$KEYSTORE_B64" | base64 -d > studio.keystore
+            KS_FILE="studio.keystore"
+            KS_PASS="${KEYSTORE_PASS:-android}"
+            K_ALIAS="${KEY_ALIAS:-androiddebugkey}"
+            K_PASS="${KEY_PASS:-android}"
+          else
+            echo "::warning::Secret STUDIO_KEYSTORE_B64 belum diset; membuat debug keystore sementara."
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey \
+              -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=StudioApps,O=ETR,C=ID" > /dev/null 2>&1
+            KS_FILE="debug.keystore"
+            KS_PASS="android"
+            K_ALIAS="androiddebugkey"
+            K_PASS="android"
+          fi
 
-          "$BUILD_TOOLS/apksigner" sign --ks debug.keystore --ks-pass pass:android \
-            --key-pass pass:android --out "../out/${SAFE_NAME}.apk" aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks "$KS_FILE" --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$K_PASS" --ks-key-alias "$K_ALIAS" \
+            --out "../out/${SAFE_NAME}.apk" aligned.apk
           "$BUILD_TOOLS/apksigner" verify --verbose "../out/${SAFE_NAME}.apk"
-          echo "=== APK SIAP ==="
+          echo "=== APK HYBRID SIAP ==="
           ls -lh "../out/${SAFE_NAME}.apk"
 
-      - name: Compile C# (Verbose)
-        if: inputs.lang == 'cs'
+      - name: Compile C# (.NET 8)
+        if: env.HAS_CS == 'true'
         run: |
+          set -e
           cd work
+          CSPROJ=$(find . -maxdepth 3 -name "*.csproj" | head -n 1)
+          if [ -z "$CSPROJ" ]; then
+            echo "::warning::File .csproj tidak ditemukan; lewati compile C#."
+            exit 0
+          fi
           dotnet --info
-          dotnet restore --verbosity normal
-          dotnet build -c Release --no-restore --verbosity normal
-          dotnet publish -c Release --no-build -o ../out/cs_publish
-          echo "=== Output Smoke Test ==="
+          dotnet restore "$CSPROJ" --verbosity normal
+          dotnet build "$CSPROJ" -c Release --no-restore --verbosity normal
+          dotnet publish "$CSPROJ" -c Release --no-build -o ../out/cs_publish
           DLL=$(find ../out/cs_publish -maxdepth 1 -name "*.dll" | head -n 1)
           if [ -n "$DLL" ]; then
+            echo "=== Smoke Test .NET ==="
             dotnet "$DLL" || true
           fi
 
