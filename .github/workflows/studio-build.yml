@@ -153,7 +153,7 @@ jobs:
                   super.onCreate(savedInstanceState);
                   ScrollView sv = new ScrollView(this);
                   sv.setBackgroundColor(Color.parseColor("#1B1917"));
-                  TextView tv = new TextView(this);
+                  final TextView tv = new TextView(this);
                   tv.setTextColor(Color.parseColor("#EAE3D9"));
                   tv.setTypeface(Typeface.MONOSPACE);
                   tv.setTextSize(13f);
@@ -162,25 +162,33 @@ jobs:
                   sv.addView(tv);
                   setContentView(sv);
 
-                  new Thread(() -> {
-                      StringBuilder out = new StringBuilder();
-                      try {
-                          String bin = getApplicationInfo().nativeLibraryDir + "/libappbin.so";
-                          ProcessBuilder pb = new ProcessBuilder(bin);
-                          pb.redirectErrorStream(true);
-                          Process p = pb.start();
-                          BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
-                          String line;
-                          while ((line = br.readLine()) != null) {
-                              out.append(line).append("\\n");
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          StringBuilder out = new StringBuilder();
+                          try {
+                              String bin = getApplicationInfo().nativeLibraryDir + "/libappbin.so";
+                              ProcessBuilder pb = new ProcessBuilder(bin);
+                              pb.redirectErrorStream(true);
+                              Process p = pb.start();
+                              BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                              String line;
+                              while ((line = br.readLine()) != null) {
+                                  out.append(line).append("\\n");
+                              }
+                              int code = p.waitFor();
+                              out.append("\\n[Exit code: ").append(code).append("]");
+                          } catch (Exception e) {
+                              out.append("\\n[ERROR] ").append(e.getMessage());
                           }
-                          int code = p.waitFor();
-                          out.append("\\n[Exit code: ").append(code).append("]");
-                      } catch (Exception e) {
-                          out.append("\\n[ERROR] ").append(e.getMessage());
+                          final String result = out.toString();
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  tv.setText(result);
+                              }
+                          });
                       }
-                      final String result = out.toString();
-                      runOnUiThread(() -> tv.setText(result));
                   }).start();
               }
           }
