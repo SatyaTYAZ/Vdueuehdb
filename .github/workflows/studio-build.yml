@@ -32,18 +32,19 @@ jobs:
           echo "APP_PKG=$APP_PKG" >> $GITHUB_ENV
           echo "Nama App: $APP_NAME | Package: $APP_PKG"
 
-      - name: Setup Android SDK & NDK (C/C++)
-        if: inputs.lang == 'c' || inputs.lang == 'cpp'
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK & Build-Tools (C/C++)
+      - name: Setup Android NDK & Build-Tools (C/C++)
         if: inputs.lang == 'c' || inputs.lang == 'cpp'
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
-          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/34.0.0" >> $GITHUB_ENV
-          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar" >> $GITHUB_ENV
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          echo "Menggunakan Android SDK: $SDK_ROOT"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_HOME=$SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_NDK=$SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "BUILD_TOOLS=$SDK_ROOT/build-tools/34.0.0" >> $GITHUB_ENV
+          echo "ANDROID_JAR=$SDK_ROOT/platforms/android-34/android.jar" >> $GITHUB_ENV
 
       - name: Setup .NET 8 (C#)
         if: inputs.lang == 'cs'
@@ -54,6 +55,7 @@ jobs:
       - name: Compile C (Host Smoke Test + Android ARM64)
         if: inputs.lang == 'c'
         run: |
+          set -e
           cd work
           # 1. Host build untuk smoke test log
           if [ -f CMakeLists.txt ]; then
@@ -78,6 +80,7 @@ jobs:
       - name: Compile C++ (Host Smoke Test + Android ARM64)
         if: inputs.lang == 'cpp'
         run: |
+          set -e
           cd work
           # 1. Host build untuk smoke test log
           if [ -f CMakeLists.txt ]; then
