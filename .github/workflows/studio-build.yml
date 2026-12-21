@@ -57,7 +57,6 @@ jobs:
         run: |
           set -e
           cd work
-          # 1. Host build untuk smoke test log
           if [ -f CMakeLists.txt ]; then
             cmake -S . -B build_host -DCMAKE_VERBOSE_MAKEFILE=ON
             cmake --build build_host --verbose
@@ -68,7 +67,6 @@ jobs:
           if [ -f build_host/app_bin ]; then ./build_host/app_bin || true
           elif [ -f host_bin ]; then ./host_bin || true; fi
 
-          # 2. Cross-compile untuk Android arm64-v8a
           CC_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
           INC_FLAG=""
           [ -d include ] && INC_FLAG="-Iinclude"
@@ -82,7 +80,6 @@ jobs:
         run: |
           set -e
           cd work
-          # 1. Host build untuk smoke test log
           if [ -f CMakeLists.txt ]; then
             cmake -S . -B build_host -DCMAKE_VERBOSE_MAKEFILE=ON
             cmake --build build_host --verbose
@@ -93,7 +90,6 @@ jobs:
           if [ -f build_host/app_bin ]; then ./build_host/app_bin || true
           elif [ -f host_bin ]; then ./host_bin || true; fi
 
-          # 2. Cross-compile untuk Android arm64-v8a
           CXX_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
           INC_FLAG=""
           [ -d include ] && INC_FLAG="-Iinclude"
@@ -147,13 +143,17 @@ jobs:
           import java.io.BufferedReader;
           import java.io.InputStreamReader;
 
-          public class MainActivity extends Activity {
+          public class MainActivity extends Activity implements Runnable {
+              private TextView tv;
+              private String resultText = "";
+              private volatile boolean done = false;
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   ScrollView sv = new ScrollView(this);
                   sv.setBackgroundColor(Color.parseColor("#1B1917"));
-                  final TextView tv = new TextView(this);
+                  tv = new TextView(this);
                   tv.setTextColor(Color.parseColor("#EAE3D9"));
                   tv.setTypeface(Typeface.MONOSPACE);
                   tv.setTextSize(13f);
@@ -162,40 +162,40 @@ jobs:
                   sv.addView(tv);
                   setContentView(sv);
 
-                  new Thread(new Runnable() {
-                      @Override
-                      public void run() {
-                          StringBuilder out = new StringBuilder();
-                          try {
-                              String bin = getApplicationInfo().nativeLibraryDir + "/libappbin.so";
-                              ProcessBuilder pb = new ProcessBuilder(bin);
-                              pb.redirectErrorStream(true);
-                              Process p = pb.start();
-                              BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
-                              String line;
-                              while ((line = br.readLine()) != null) {
-                                  out.append(line).append("\\n");
-                              }
-                              int code = p.waitFor();
-                              out.append("\\n[Exit code: ").append(code).append("]");
-                          } catch (Exception e) {
-                              out.append("\\n[ERROR] ").append(e.getMessage());
-                          }
-                          final String result = out.toString();
-                          runOnUiThread(new Runnable() {
-                              @Override
-                              public void run() {
-                                  tv.setText(result);
-                              }
-                          });
+                  new Thread(this).start();
+              }
+
+              @Override
+              public void run() {
+                  if (done) {
+                      tv.setText(resultText);
+                      return;
+                  }
+                  StringBuilder out = new StringBuilder();
+                  try {
+                      String bin = getApplicationInfo().nativeLibraryDir + "/libappbin.so";
+                      ProcessBuilder pb = new ProcessBuilder(bin);
+                      pb.redirectErrorStream(true);
+                      Process p = pb.start();
+                      BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                      String line;
+                      while ((line = br.readLine()) != null) {
+                          out.append(line).append("\\n");
                       }
-                  }).start();
+                      int code = p.waitFor();
+                      out.append("\\n[Exit code: ").append(code).append("]");
+                  } catch (Exception e) {
+                      out.append("\\n[ERROR] ").append(e.getMessage());
+                  }
+                  resultText = out.toString();
+                  done = true;
+                  runOnUiThread(this);
               }
           }
           EOF
 
           javac -source 8 -target 8 -bootclasspath "$ANDROID_JAR" -d apk_work/classes "apk_work/src/$PKG_DIR/MainActivity.java"
-          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output apk_work/dex $(find apk_work/classes -name "*.class")
+          "$BUILD_TOOLS/d8" --min-api 24 --lib "$ANDROID_JAR" --output apk_work/dex $(find apk_work/classes -name "*.class")
           "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest apk_work/AndroidManifest.xml -o apk_work/unsigned.apk --auto-add-overlay
 
           cd apk_work
