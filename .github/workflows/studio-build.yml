@@ -204,6 +204,13 @@ jobs:
           PYICON
           fi
 
+          # Pastikan local.properties tersedia agar Gradle wrapper lama selalu menemukan Android SDK
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -f local.properties ] && [ -d "$SDK_ROOT" ]; then
+            echo "sdk.dir=$SDK_ROOT" > local.properties
+            echo "=== Dibuat local.properties -> sdk.dir=$SDK_ROOT ==="
+          fi
+
           # Sinkronisasi permissions & usesCleartextTraffic dari studio.json ke Mode A Gradle
           if [ -f app/src/main/AndroidManifest.xml ]; then
             python3 - << 'PYGMF'
@@ -693,7 +700,7 @@ jobs:
           CLASS_FILES=$(find apk_work/classes -name "*.class")
           DEX_MODE="--debug"
           [ "$BUILD_TYPE" = "release" ] && DEX_MODE="--release"
-          R8_JAR=$(find "$BUILD_TOOLS" "$ANDROID_HOME" -name "r8.jar" 2>/dev/null | head -n 1 || true)
+          R8_JAR=$(find "$BUILD_TOOLS" "$ANDROID_HOME" \( -name "r8.jar" -o -name "d8.jar" \) 2>/dev/null | head -n 1 || true)
           if [ "$MINIFY" = "true" ] && [ -n "$R8_JAR" ]; then
             echo "=== Menjalankan R8 Minify & Obfuscate ==="
             PG_RULE="work/proguard-rules.pro"
