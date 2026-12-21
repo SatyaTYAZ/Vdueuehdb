@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       lang:
-        description: "Mode build (auto, java, kotlin, c, cpp, cs)"
+        description: "Mode build (auto, gradle, java, kotlin, c, cpp, cs)"
         required: false
         default: "auto"
         type: string
@@ -25,7 +25,7 @@ jobs:
       - name: Checkout branch build
         uses: actions/checkout@v4
 
-      - name: Ekstrak project & deteksi konfigurasi produksi
+      - name: Ekstrak project & deteksi mode (Hybrid / Gradle AS / C#)
         run: |
           set -e
           mkdir -p work out
@@ -52,22 +52,28 @@ jobs:
             BUILD_TYPE=$(jq -r '.buildType // "debug"' work/studio.json 2>/dev/null || echo "debug")
           fi
 
+          # Deteksi Android Studio / Gradle project
+          HAS_GRADLE="false"
+          if { [ -f work/settings.gradle ] || [ -f work/settings.gradle.kts ]; } && \
+             { [ -f work/app/build.gradle ] || [ -f work/app/build.gradle.kts ]; }; then
+            HAS_GRADLE="true"
+          fi
+
           HAS_JAVA=$(find work -name "*.java" | grep -q . && echo "true" || echo "false")
           HAS_KT=$(find work -name "*.kt" | grep -q . && echo "true" || echo "false")
           HAS_C=$(find work -name "*.c" | grep -q . && echo "true" || echo "false")
           HAS_CPP=$(find work \( -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" \) | grep -q . && echo "true" || echo "false")
           HAS_CS=$(find work \( -name "*.cs" -o -name "*.csproj" \) | grep -q . && echo "true" || echo "false")
           HAS_DEPS=$([ -f work/deps.txt ] && grep -vqE '^\s*(#|$)' work/deps.txt && echo "true" || echo "false")
-          HAS_CMAKE=$([ -f work/CMakeLists.txt ] && echo "true" || echo "false")
           HAS_JNI=$(grep -rnE "JNI_OnLoad|JNIEXPORT|Java_[A-Za-z0-9_]+" work --include="*.c" --include="*.cpp" --include="*.cc" --include="*.h" --include="*.hpp" >/dev/null 2>&1 && echo "true" || echo "false")
 
-          BUILD_ANDROID="false"
-          if [ "$HAS_JAVA" = "true" ] || [ "$HAS_KT" = "true" ] || [ "$HAS_C" = "true" ] || [ "$HAS_CPP" = "true" ]; then
-            BUILD_ANDROID="true"
+          BUILD_HYBRID_ANDROID="false"
+          if [ "$HAS_GRADLE" = "false" ] && { [ "$HAS_JAVA" = "true" ] || [ "$HAS_KT" = "true" ] || [ "$HAS_C" = "true" ] || [ "$HAS_CPP" = "true" ]; }; then
+            BUILD_HYBRID_ANDROID="true"
           fi
 
-          if [ "$BUILD_ANDROID" = "false" ] && [ "$HAS_CS" = "false" ]; then
-            echo "::error::Project Empty — belum ada file kode (.java, .kt, .c, .cpp, .cs) untuk di-build."
+          if [ "$HAS_GRADLE" = "false" ] && [ "$BUILD_HYBRID_ANDROID" = "false" ] && [ "$HAS_CS" = "false" ]; then
+            echo "::error::Project Empty — belum ada file kode (.java, .kt, .c, .cpp, .cs) atau Gradle project."
             exit 1
           fi
 
@@ -84,30 +90,78 @@ jobs:
             echo "HW_ACCEL=$HW_ACCEL"
             echo "ABIS=$ABIS"
             echo "BUILD_TYPE=$BUILD_TYPE"
+            echo "HAS_GRADLE=$HAS_GRADLE"
             echo "HAS_JAVA=$HAS_JAVA"
             echo "HAS_KT=$HAS_KT"
             echo "HAS_C=$HAS_C"
             echo "HAS_CPP=$HAS_CPP"
             echo "HAS_CS=$HAS_CS"
             echo "HAS_DEPS=$HAS_DEPS"
-            echo "HAS_CMAKE=$HAS_CMAKE"
             echo "HAS_JNI=$HAS_JNI"
-            echo "BUILD_ANDROID=$BUILD_ANDROID"
+            echo "BUILD_HYBRID_ANDROID=$BUILD_HYBRID_ANDROID"
           } >> "$GITHUB_ENV"
 
           echo "=== Deteksi ==="
-          echo "Java=$HAS_JAVA | Kotlin=$HAS_KT | C=$HAS_C | C++=$HAS_CPP | C#=$HAS_CS | Deps=$HAS_DEPS | JNI=$HAS_JNI"
-          echo "BuildType=$BUILD_TYPE | ABIs=$ABIS | Orientation=$ORIENTATION | HwAccel=$HW_ACCEL"
+          echo "GradleAS=$HAS_GRADLE | HybridAndroid=$BUILD_HYBRID_ANDROID | Java=$HAS_JAVA | Kotlin=$HAS_KT | C=$HAS_C | C++=$HAS_CPP | C#=$HAS_CS | Deps=$HAS_DEPS | JNI=$HAS_JNI"
 
+      # ========================================================================
+      # MODE A: ANDROID STUDIO / GRADLE PENUH
+      # ========================================================================
+      - name: Setup JDK 17 (Gradle Android Studio)
+        if: env.HAS_GRADLE == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle Cache (Android Studio)
+        if: env.HAS_GRADLE == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android Studio Project (Gradle)
+        if: env.HAS_GRADLE == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.STUDIO_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.STUDIO_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.STUDIO_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.STUDIO_KEY_PASS }}
+        run: |
+          set -e
+          cd work
+          TASK="assembleDebug"
+          [ "$BUILD_TYPE" = "release" ] && TASK="assembleRelease"
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew "$TASK" --no-daemon --stacktrace
+          else
+            echo "gradlew tidak ditemukan — menggunakan gradle bawaan runner"
+            gradle "$TASK" --no-daemon --stacktrace
+          fi
+
+          APK_FOUND=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APK_FOUND" ]; then
+            echo "::error::APK tidak ditemukan di app/build/outputs/apk"
+            exit 1
+          fi
+          SAFE_NAME=$(echo "$APP_NAME" | tr -cd '[:alnum:]_-')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="StudioApp"
+          cp "$APK_FOUND" "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
+          echo "=== GRADLE APK SIAP ==="
+          ls -lh "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
+
+      # ========================================================================
+      # MODE B: HYBRID RINGAN (Java + Kotlin + C/C++ Multi-ABI + deps.txt)
+      # ========================================================================
       - name: Cache Kotlin Compiler
-        if: env.HAS_KT == 'true'
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_KT == 'true'
         uses: actions/cache@v4
         with:
           path: /tmp/kotlinc_cache
           key: kotlinc-1.9.24
 
       - name: Cache Dependencies (deps.txt)
-        if: env.HAS_DEPS == 'true'
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_DEPS == 'true'
         uses: actions/cache@v4
         with:
           path: /tmp/studio_deps_cache
@@ -116,7 +170,7 @@ jobs:
             deps-
 
       - name: Unduh & Ekstrak Dependency (deps.txt -> JAR / AAR / Native .so)
-        if: env.HAS_DEPS == 'true' && env.BUILD_ANDROID == 'true'
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_DEPS == 'true'
         run: |
           set -e
           mkdir -p work/libs apk_work/lib /tmp/studio_deps_cache
@@ -167,12 +221,11 @@ jobs:
                       extract_aar(cached, fname[:-4])
                   else:
                       shutil.copy2(cached, os.path.join(libs_dir, fname))
-                      print(f"  [URL->JAR] {fname}")
                   continue
 
               parts = dep.split(":")
               if len(parts) < 3:
-                  print(f"  [SKIP] Format tidak valid (gunakan group:artifact:version): {dep}")
+                  print(f"  [SKIP] Format tidak valid: {dep}")
                   continue
               group, artifact, version = parts[0], parts[1], parts[2]
               gpath = group.replace(".", "/")
@@ -200,12 +253,11 @@ jobs:
                           shutil.copy2(cached, os.path.join(libs_dir, fname))
                       break
               if not found:
-                  raise RuntimeError(f"Dependency gagal ditemukan di Maven Central / Google Maven: {dep}")
+                  raise RuntimeError(f"Dependency tidak ditemukan: {dep}")
           PYEOF
-          ls -lh work/libs/ || true
 
       - name: Setup Android SDK, Build-Tools & NDK (Hybrid Android)
-        if: env.BUILD_ANDROID == 'true'
+        if: env.BUILD_HYBRID_ANDROID == 'true'
         run: |
           set -e
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -226,7 +278,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Setup Kotlin Compiler (kotlinc)
-        if: env.HAS_KT == 'true'
+        if: env.BUILD_HYBRID_ANDROID == 'true' && env.HAS_KT == 'true'
         run: |
           set -e
           mkdir -p /tmp/kotlinc_cache
@@ -238,14 +290,8 @@ jobs:
           echo "/tmp/kotlinc_cache/kotlinc/bin" >> "$GITHUB_PATH"
           echo "KOTLIN_STDLIB=/tmp/kotlinc_cache/kotlinc/lib/kotlin-stdlib.jar" >> "$GITHUB_ENV"
 
-      - name: Setup .NET 8 (C#)
-        if: env.HAS_CS == 'true'
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "8.0.x"
-
       - name: Compile Native C/C++ (Multi-ABI + Game/GLES3 Flags)
-        if: env.HAS_C == 'true' || env.HAS_CPP == 'true'
+        if: env.BUILD_HYBRID_ANDROID == 'true' && (env.HAS_C == 'true' || env.HAS_CPP == 'true')
         run: |
           set -e
           C_FILES=$(find work -name "*.c" | sort)
@@ -258,20 +304,10 @@ jobs:
 
           MODE="$NATIVE_MODE"
           if [ "$MODE" = "auto" ]; then
-            if [ "$HAS_JNI" = "true" ]; then
-              MODE="jni"
-            else
-              MODE="exec"
-            fi
-          fi
-          echo "=== Mode Native: $MODE | BuildType: $BUILD_TYPE | ABIs: $ABIS ==="
-
-          if [ "$BUILD_TYPE" = "release" ]; then
-            OPT_FLAGS="-O3 -ffast-math -DNDEBUG"
-          else
-            OPT_FLAGS="-O2"
+            [ "$HAS_JNI" = "true" ] && MODE="jni" || MODE="exec"
           fi
 
+          [ "$BUILD_TYPE" = "release" ] && OPT_FLAGS="-O3 -ffast-math -DNDEBUG" || OPT_FLAGS="-O2"
           GAME_LIBS="-llog -landroid -lEGL -lGLESv3 -lOpenSLES -lm"
 
           IFS=',' read -ra ABI_LIST <<< "$ABIS"
@@ -283,7 +319,6 @@ jobs:
               x86_64)      TRIPLE="x86_64-linux-android" ;;
               *) echo "::warning::ABI tidak dikenal: $ABI"; continue ;;
             esac
-
             CC_A="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/${TRIPLE}${MIN_SDK}-clang"
             CXX_A="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/${TRIPLE}${MIN_SDK}-clang++"
             mkdir -p "apk_work/lib/$ABI"
@@ -303,12 +338,11 @@ jobs:
                 $CC_A $OPT_FLAGS -fPIE -pie -Wall $INC_FLAGS $C_FILES -llog -lm -o "$OUT_SO"
               fi
             fi
-            echo "Built: $OUT_SO"
           done
           ls -lh apk_work/lib/*/
 
       - name: Compile Hybrid Kotlin + Java + Package & Sign APK
-        if: env.BUILD_ANDROID == 'true'
+        if: env.BUILD_HYBRID_ANDROID == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.STUDIO_KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.STUDIO_KEYSTORE_PASS }}
@@ -459,17 +493,14 @@ jobs:
           fi
 
           if [ -n "$KT_FILES" ]; then
-            echo "=== Compile Kotlin ==="
             kotlinc -cp "$CP" -jvm-target 1.8 -d apk_work/classes $KT_FILES $JAVA_FILES $GEN_JAVA
           fi
 
           ALL_JAVA=$(echo "$JAVA_FILES $GEN_JAVA" | xargs)
           if [ -n "$ALL_JAVA" ]; then
-            echo "=== Compile Java ==="
             javac -source 8 -target 8 -cp "$CP:apk_work/classes" -d apk_work/classes $ALL_JAVA
           fi
 
-          echo "=== Konversi DEX (d8) ==="
           CLASS_FILES=$(find apk_work/classes -name "*.class")
           DEX_MODE="--debug"
           [ "$BUILD_TYPE" = "release" ] && DEX_MODE="--release"
@@ -490,7 +521,6 @@ jobs:
             K_ALIAS="${KEY_ALIAS:-androiddebugkey}"
             K_PASS="${KEY_PASS:-android}"
           else
-            echo "::warning::Secret STUDIO_KEYSTORE_B64 belum diset; membuat debug keystore sementara."
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey \
               -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=StudioApps,O=ETR,C=ID" > /dev/null 2>&1
@@ -504,18 +534,23 @@ jobs:
             --key-pass "pass:$K_PASS" --ks-key-alias "$K_ALIAS" \
             --out "../out/${SAFE_NAME}-${BUILD_TYPE}.apk" aligned.apk
           "$BUILD_TOOLS/apksigner" verify --verbose "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
-          ls -lh "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
+
+      # ========================================================================
+      # MODE C: C# (.NET 8)
+      # ========================================================================
+      - name: Setup .NET 8 (C#)
+        if: env.HAS_CS == 'true' && env.HAS_GRADLE == 'false'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
       - name: Compile C# (.NET 8)
-        if: env.HAS_CS == 'true'
+        if: env.HAS_CS == 'true' && env.HAS_GRADLE == 'false'
         run: |
           set -e
           cd work
           CSPROJ=$(find . -maxdepth 3 -name "*.csproj" | head -n 1)
-          if [ -z "$CSPROJ" ]; then
-            echo "::warning::File .csproj tidak ditemukan; lewati compile C#."
-            exit 0
-          fi
+          if [ -z "$CSPROJ" ]; then exit 0; fi
           dotnet restore "$CSPROJ" --verbosity normal
           dotnet build "$CSPROJ" -c Release --no-restore --verbosity normal
           dotnet publish "$CSPROJ" -c Release --no-build -o ../out/cs_publish
