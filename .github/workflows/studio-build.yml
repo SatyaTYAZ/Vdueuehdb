@@ -49,6 +49,8 @@ jobs:
           CLEARTEXT=$(jq -r 'if .cleartextTraffic == true then "true" else "false" end' work/studio.json 2>/dev/null || echo "false")
           APP_THEME=$(jq -r '.theme // "@android:style/Theme.DeviceDefault.NoActionBar"' work/studio.json 2>/dev/null || echo "@android:style/Theme.DeviceDefault.NoActionBar")
           PERMISSIONS=$(jq -r '(.permissions // []) | join(",")' work/studio.json 2>/dev/null || echo "")
+          MINIFY=$(jq -r 'if .minify == true then "true" else "false" end' work/studio.json 2>/dev/null || echo "false")
+          EXPORT_AAB=$(jq -r 'if .exportAab == true then "true" else "false" end' work/studio.json 2>/dev/null || echo "false")
 
           BUILD_TYPE="${{ inputs.build_type }}"
           if [ -z "$BUILD_TYPE" ]; then
@@ -95,6 +97,8 @@ jobs:
             echo "CLEARTEXT=$CLEARTEXT"
             echo "APP_THEME=$APP_THEME"
             echo "PERMISSIONS=$PERMISSIONS"
+            echo "MINIFY=$MINIFY"
+            echo "EXPORT_AAB=$EXPORT_AAB"
             echo "BUILD_TYPE=$BUILD_TYPE"
             echo "HAS_GRADLE=$HAS_GRADLE"
             echo "HAS_JAVA=$HAS_JAVA"
@@ -200,12 +204,39 @@ jobs:
           PYICON
           fi
 
+          # Sinkronisasi permissions & usesCleartextTraffic dari studio.json ke Mode A Gradle
+          if [ -f app/src/main/AndroidManifest.xml ]; then
+            python3 - << 'PYGMF'
+          import os, re
+          mf = os.path.join("app", "src", "main", "AndroidManifest.xml")
+          txt = open(mf, "r", encoding="utf-8").read()
+          perms = [p.strip() for p in os.environ.get("PERMISSIONS", "").split(",") if p.strip()]
+          added_perms = []
+          for p in perms:
+              if p not in txt:
+                  added_perms.append(f'    <uses-permission android:name="{p}" />')
+          if added_perms:
+              txt = re.sub(r"(<application\b)", "\n".join(added_perms) + "\n    \1", txt, count=1)
+              print(f"  [GRADLE-MF] Ditambahkan {len(added_perms)} permission dari studio.json")
+          if os.environ.get("CLEARTEXT", "false") == "true" and "usesCleartextTraffic=" not in txt:
+              txt = re.sub(r"<application\b", '<application android:usesCleartextTraffic="true"', txt, count=1)
+              print("  [GRADLE-MF] usesCleartextTraffic=true diaktifkan")
+          open(mf, "w", encoding="utf-8").write(txt)
+          PYGMF
+          fi
+
           if [ -f gradlew ]; then
             chmod +x gradlew
             ./gradlew "$TASK" $SIGN_ARGS --no-daemon --stacktrace
+            if [ "$EXPORT_AAB" = "true" ] && [ "$BUILD_TYPE" = "release" ]; then
+              ./gradlew bundleRelease $SIGN_ARGS --no-daemon --stacktrace || echo "::warning::bundleRelease gagal — APK tetap tersedia"
+            fi
           else
             echo "gradlew tidak ditemukan — menggunakan gradle bawaan runner"
             gradle "$TASK" $SIGN_ARGS --no-daemon --stacktrace
+            if [ "$EXPORT_AAB" = "true" ] && [ "$BUILD_TYPE" = "release" ]; then
+              gradle bundleRelease $SIGN_ARGS --no-daemon --stacktrace || echo "::warning::bundleRelease gagal — APK tetap tersedia"
+            fi
           fi
 
           APK_FOUND=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
@@ -218,6 +249,14 @@ jobs:
           cp "$APK_FOUND" "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
           echo "=== GRADLE APK SIAP ==="
           ls -lh "../out/${SAFE_NAME}-${BUILD_TYPE}.apk"
+          if [ "$EXPORT_AAB" = "true" ] && [ "$BUILD_TYPE" = "release" ]; then
+            AAB_FOUND=$(find app/build/outputs/bundle -name "*.aab" | head -n 1 || true)
+            if [ -n "$AAB_FOUND" ]; then
+              cp "$AAB_FOUND" "../out/${SAFE_NAME}-release.aab"
+              echo "=== GRADLE AAB (PLAY STORE) SIAP ==="
+              ls -lh "../out/${SAFE_NAME}-release.aab"
+            fi
+          fi
 
       # ========================================================================
       # MODE B: HYBRID RINGAN (Java + Kotlin + C/C++ Multi-ABI + deps.txt)
@@ -377,7 +416,22 @@ jobs:
           fi
 
           [ "$BUILD_TYPE" = "release" ] && OPT_FLAGS="-O3 -ffast-math -DNDEBUG" || OPT_FLAGS="-O2"
-          GAME_LIBS="-llog -landroid -lEGL -lGLESv3 -lOpenSLES -lm"
+          GAME_LIBS="-llog -landroid -lEGL -lGLESv3 -lGLESv2 -lOpenSLES -lm"
+          if [ "$MIN_SDK" -ge 26 ] || grep -rqE "aaudio/AAudio\.h|AAudioStream" work --include="*.c" --include="*.cpp" --include="*.h" --include="*.hpp" 2>/dev/null; then
+            GAME_LIBS="$GAME_LIBS -laaudio"
+          fi
+          if grep -rqE "vulkan/vulkan\.h|VK_INSTANCE|vkCreateInstance" work --include="*.c" --include="*.cpp" --include="*.h" --include="*.hpp" 2>/dev/null; then
+            GAME_LIBS="$GAME_LIBS -lvulkan"
+          fi
+          GLUE_SRC=""
+          if grep -rqE "android_native_app_glue\.h|android_main\s*\(" work --include="*.c" --include="*.cpp" --include="*.h" --include="*.hpp" 2>/dev/null; then
+            GLUE_DIR="$ANDROID_NDK/sources/android/native_app_glue"
+            if [ -f "$GLUE_DIR/android_native_app_glue.c" ]; then
+              GLUE_SRC="$GLUE_DIR/android_native_app_glue.c"
+              INC_FLAGS="$INC_FLAGS -I$GLUE_DIR"
+              echo "=== Terdeteksi NativeActivity murni — menyertakan android_native_app_glue.c ==="
+            fi
+          fi
 
           IFS=',' read -ra ABI_LIST <<< "$ABIS"
           for ABI in "${ABI_LIST[@]}"; do
@@ -395,9 +449,9 @@ jobs:
             if [ "$MODE" = "jni" ]; then
               OUT_SO="apk_work/lib/$ABI/libappnative.so"
               if [ -n "$CPP_FILES" ]; then
-                $CXX_A $OPT_FLAGS -std=c++17 -fPIC -shared -static-libstdc++ -Wall $INC_FLAGS $C_FILES $CPP_FILES $GAME_LIBS -o "$OUT_SO"
+                $CXX_A $OPT_FLAGS -std=c++17 -fPIC -shared -static-libstdc++ -Wall $INC_FLAGS $C_FILES $CPP_FILES $GLUE_SRC $GAME_LIBS -o "$OUT_SO"
               else
-                $CC_A $OPT_FLAGS -fPIC -shared -Wall $INC_FLAGS $C_FILES $GAME_LIBS -o "$OUT_SO"
+                $CC_A $OPT_FLAGS -fPIC -shared -Wall $INC_FLAGS $C_FILES $GLUE_SRC $GAME_LIBS -o "$OUT_SO"
               fi
             else
               OUT_SO="apk_work/lib/$ABI/libappbin.so"
@@ -639,7 +693,24 @@ jobs:
           CLASS_FILES=$(find apk_work/classes -name "*.class")
           DEX_MODE="--debug"
           [ "$BUILD_TYPE" = "release" ] && DEX_MODE="--release"
-          "$BUILD_TOOLS/d8" $DEX_MODE --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output apk_work/dex $CLASS_FILES $EXTRA_JARS
+          R8_JAR=$(find "$BUILD_TOOLS" "$ANDROID_HOME" -name "r8.jar" 2>/dev/null | head -n 1 || true)
+          if [ "$MINIFY" = "true" ] && [ -n "$R8_JAR" ]; then
+            echo "=== Menjalankan R8 Minify & Obfuscate ==="
+            PG_RULE="work/proguard-rules.pro"
+            if [ ! -f "$PG_RULE" ]; then
+              cat > apk_work/default-rules.pro << 'PGEOF'
+          -keep public class * extends android.app.Activity
+          -keep public class * extends android.app.Service
+          -keep public class * extends android.content.BroadcastReceiver
+          -keepclassmembers class * { public static native <methods>; public native <methods>; }
+          -dontwarn **
+          PGEOF
+              PG_RULE="apk_work/default-rules.pro"
+            fi
+            java -cp "$R8_JAR" com.android.tools.r8.R8 --release --min-api "$MIN_SDK" --lib "$ANDROID_JAR"               --pg-conf "$PG_RULE" --output apk_work/dex $CLASS_FILES $EXTRA_JARS ||               "$BUILD_TOOLS/d8" $DEX_MODE --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output apk_work/dex $CLASS_FILES $EXTRA_JARS
+          else
+            "$BUILD_TOOLS/d8" $DEX_MODE --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output apk_work/dex $CLASS_FILES $EXTRA_JARS
+          fi
 
           cd apk_work
           cp dex/classes*.dex .
