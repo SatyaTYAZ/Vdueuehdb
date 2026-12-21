@@ -146,6 +146,44 @@ jobs:
             fi
           fi
 
+          if [ -f icon.png ]; then
+            echo "=== Menyiapkan Custom APK Icon (Gradle) dari icon.png ==="
+            python3 - << 'PYICON'
+          import os, shutil, re
+          src = "icon.png"
+          res_root = os.path.join("app", "src", "main", "res")
+          sizes = {"mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96, "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192}
+          try:
+              from PIL import Image
+              img = Image.open(src).convert("RGBA")
+              w, h = img.size
+              m = min(w, h)
+              img = img.crop(((w - m) // 2, (h - m) // 2, (w + m) // 2, (h + m) // 2))
+              for folder, px in sizes.items():
+                  d = os.path.join(res_root, folder)
+                  os.makedirs(d, exist_ok=True)
+                  out = img.resize((px, px), Image.LANCZOS)
+                  out.save(os.path.join(d, "ic_launcher.png"), "PNG")
+                  out.save(os.path.join(d, "ic_launcher_round.png"), "PNG")
+              print("  [ICON] Berhasil generate mipmap mdpi..xxxhdpi via Pillow")
+          except Exception as e:
+              print(f"  [ICON] Pillow tidak tersedia ({e}), menyalin icon.png langsung")
+              for folder in sizes:
+                  d = os.path.join(res_root, folder)
+                  os.makedirs(d, exist_ok=True)
+                  shutil.copy2(src, os.path.join(d, "ic_launcher.png"))
+                  shutil.copy2(src, os.path.join(d, "ic_launcher_round.png"))
+
+          mf = os.path.join("app", "src", "main", "AndroidManifest.xml")
+          if os.path.exists(mf):
+              txt = open(mf, "r", encoding="utf-8").read()
+              if "android:icon=" not in txt:
+                  txt = re.sub(r"<application\b", '<application\n        android:icon="@mipmap/ic_launcher"\n        android:roundIcon="@mipmap/ic_launcher_round"', txt, count=1)
+                  open(mf, "w", encoding="utf-8").write(txt)
+                  print("  [ICON] android:icon disisipkan ke AndroidManifest.xml")
+          PYICON
+          fi
+
           if [ -f gradlew ]; then
             chmod +x gradlew
             ./gradlew "$TASK" $SIGN_ARGS --no-daemon --stacktrace
@@ -375,8 +413,58 @@ jobs:
 
           mkdir -p apk_work/classes apk_work/dex apk_work/gen "apk_work/src/$PKG_DIR"
 
+          HAS_ICON="false"
+          if [ -f work/icon.png ]; then
+            echo "=== Menyiapkan Custom APK Icon (Hybrid) dari work/icon.png ==="
+            python3 - << 'PYICON'
+          import os, shutil
+          src = "work/icon.png"
+          res_root = "work/res"
+          sizes = {"mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96, "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192}
+          try:
+              from PIL import Image
+              img = Image.open(src).convert("RGBA")
+              w, h = img.size
+              m = min(w, h)
+              img = img.crop(((w - m) // 2, (h - m) // 2, (w + m) // 2, (h + m) // 2))
+              for folder, px in sizes.items():
+                  d = os.path.join(res_root, folder)
+                  os.makedirs(d, exist_ok=True)
+                  out = img.resize((px, px), Image.LANCZOS)
+                  out.save(os.path.join(d, "ic_launcher.png"), "PNG")
+                  out.save(os.path.join(d, "ic_launcher_round.png"), "PNG")
+              print("  [ICON] Berhasil generate mipmap mdpi..xxxhdpi via Pillow")
+          except Exception as e:
+              print(f"  [ICON] Pillow tidak tersedia ({e}), menyalin icon.png langsung")
+              for folder in sizes:
+                  d = os.path.join(res_root, folder)
+                  os.makedirs(d, exist_ok=True)
+                  shutil.copy2(src, os.path.join(d, "ic_launcher.png"))
+                  shutil.copy2(src, os.path.join(d, "ic_launcher_round.png"))
+          PYICON
+            HAS_ICON="true"
+          elif [ -d work/res ] && find work/res -name "ic_launcher.*" | grep -q .; then
+            HAS_ICON="true"
+          fi
+
+          ICON_ATTR=""
+          if [ "$HAS_ICON" = "true" ]; then
+            ICON_ATTR='android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"'
+          fi
+
           if [ -f work/AndroidManifest.xml ]; then
             cp work/AndroidManifest.xml apk_work/AndroidManifest.xml
+            if [ "$HAS_ICON" = "true" ]; then
+              python3 - << 'PYMF'
+          import re
+          mf = "apk_work/AndroidManifest.xml"
+          txt = open(mf, "r", encoding="utf-8").read()
+          if "android:icon=" not in txt:
+              txt = re.sub(r"<application\b", '<application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"', txt, count=1)
+              open(mf, "w", encoding="utf-8").write(txt)
+              print("  [ICON] android:icon disisipkan ke AndroidManifest.xml kustom")
+          PYMF
+            fi
           else
             ORIENT_ATTR=""
             if [ "$ORIENTATION" != "unspecified" ] && [ -n "$ORIENTATION" ]; then
@@ -390,6 +478,7 @@ jobs:
               <uses-sdk android:minSdkVersion="$MIN_SDK" android:targetSdkVersion="$TARGET_SDK" />
               <application
                   android:label="$XML_NAME"
+                  $ICON_ATTR
                   android:hardwareAccelerated="$HW_ACCEL"
                   android:extractNativeLibs="true"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
