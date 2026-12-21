@@ -129,14 +129,29 @@ jobs:
           set -e
           cd work
           TASK="assembleDebug"
-          [ "$BUILD_TYPE" = "release" ] && TASK="assembleRelease"
+          SIGN_ARGS=""
+
+          if [ "$BUILD_TYPE" = "release" ]; then
+            TASK="assembleRelease"
+            if [ -n "$KEYSTORE_B64" ]; then
+              KS_PATH="$PWD/studio-release.keystore"
+              echo "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
+              SIGN_ARGS="-Pandroid.injected.signing.store.file=$KS_PATH \
+                -Pandroid.injected.signing.store.password=${KEYSTORE_PASS:-android} \
+                -Pandroid.injected.signing.key.alias=${KEY_ALIAS:-androiddebugkey} \
+                -Pandroid.injected.signing.key.password=${KEY_PASS:-android}"
+              echo "=== Release signing menggunakan STUDIO_KEYSTORE_B64 ==="
+            else
+              echo "::warning::STUDIO_KEYSTORE_B64 tidak diset — APK release bisa unsigned jika build.gradle belum mengatur signingConfigs."
+            fi
+          fi
 
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew "$TASK" --no-daemon --stacktrace
+            ./gradlew "$TASK" $SIGN_ARGS --no-daemon --stacktrace
           else
             echo "gradlew tidak ditemukan — menggunakan gradle bawaan runner"
-            gradle "$TASK" --no-daemon --stacktrace
+            gradle "$TASK" $SIGN_ARGS --no-daemon --stacktrace
           fi
 
           APK_FOUND=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
@@ -415,13 +430,18 @@ jobs:
 
           CP="$ANDROID_JAR"
           EXTRA_JARS=""
+          HAS_CUSTOM_KT_STDLIB="false"
           if [ -d work/libs ]; then
             for j in $(find work/libs -name "*.jar" | sort); do
               CP="$CP:$j"
               EXTRA_JARS="$EXTRA_JARS $j"
+              case "$(basename "$j")" in
+                kotlin-stdlib*.jar) HAS_CUSTOM_KT_STDLIB="true" ;;
+              esac
             done
           fi
-          if [ "$HAS_KT" = "true" ] && [ -n "$KOTLIN_STDLIB" ]; then
+          # Hindari duplicate class jika deps.txt sudah mengunduh kotlin-stdlib sendiri
+          if [ "$HAS_KT" = "true" ] && [ -n "$KOTLIN_STDLIB" ] && [ "$HAS_CUSTOM_KT_STDLIB" = "false" ]; then
             CP="$CP:$KOTLIN_STDLIB"
             EXTRA_JARS="$EXTRA_JARS $KOTLIN_STDLIB"
           fi
