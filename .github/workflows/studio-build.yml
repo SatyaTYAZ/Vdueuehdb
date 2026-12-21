@@ -1,0 +1,91 @@
+name: Studio Apps Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "ID Build sementara"
+        required: true
+        type: string
+      lang:
+        description: "Bahasa project (c, cpp, cs)"
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch build
+        uses: actions/checkout@v4
+
+      - name: Ekstrak project lokal
+        run: |
+          mkdir -p work out
+          ls -la payload/
+          unzip -o payload/project.zip -d work
+          echo "=== Struktur Project ==="
+          find work -maxdepth 3 -type f
+
+      - name: Setup .NET 8 (untuk C#)
+        if: inputs.lang == 'cs'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Compile C (Verbose)
+        if: inputs.lang == 'c'
+        run: |
+          cd work
+          if [ -f CMakeLists.txt ]; then
+            cmake -S . -B build -DCMAKE_VERBOSE_MAKEFILE=ON
+            cmake --build build --verbose
+            cp -r build/* ../out/ || true
+          else
+            gcc -v -Wall -Wextra -Iinclude src/*.c -o ../out/app_bin
+          fi
+          echo "=== Output Smoke Test ==="
+          if [ -f ../out/app_bin ]; then
+            ../out/app_bin || true
+          elif [ -f build/app_bin ]; then
+            ./build/app_bin || true
+          fi
+
+      - name: Compile C++ (Verbose)
+        if: inputs.lang == 'cpp'
+        run: |
+          cd work
+          if [ -f CMakeLists.txt ]; then
+            cmake -S . -B build -DCMAKE_VERBOSE_MAKEFILE=ON
+            cmake --build build --verbose
+            cp -r build/* ../out/ || true
+          else
+            g++ -v -std=c++17 -Wall -Wextra src/*.cpp -o ../out/app_bin
+          fi
+          echo "=== Output Smoke Test ==="
+          if [ -f ../out/app_bin ]; then
+            ../out/app_bin || true
+          elif [ -f build/app_bin ]; then
+            ./build/app_bin || true
+          fi
+
+      - name: Compile C# (Verbose)
+        if: inputs.lang == 'cs'
+        run: |
+          cd work
+          dotnet --info
+          dotnet restore --verbosity normal
+          dotnet build -c Release --no-restore --verbosity normal
+          dotnet publish -c Release --no-build -o ../out/cs_publish
+          echo "=== Output Smoke Test ==="
+          DLL=$(find ../out/cs_publish -maxdepth 1 -name "*.dll" | head -n 1)
+          if [ -n "$DLL" ]; then
+            dotnet "$DLL" || true
+          fi
+
+      - name: Upload Artifact Hasil Build
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-build-${{ inputs.build_id }}
+          path: out/
+          retention-days: 3
