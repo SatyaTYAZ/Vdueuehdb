@@ -22,52 +22,185 @@ jobs:
       - name: Ekstrak project lokal
         run: |
           mkdir -p work out
-          ls -la payload/
           unzip -o payload/project.zip -d work
+          find work -exec touch {} +
           echo "=== Struktur Project ==="
           find work -maxdepth 3 -type f
+          APP_NAME=$(jq -r '.name // "StudioApp"' work/studio.json)
+          APP_PKG=$(jq -r '.package // "com.etr.studioapp"' work/studio.json)
+          echo "APP_NAME=$APP_NAME" >> $GITHUB_ENV
+          echo "APP_PKG=$APP_PKG" >> $GITHUB_ENV
+          echo "Nama App: $APP_NAME | Package: $APP_PKG"
 
-      - name: Setup .NET 8 (untuk C#)
+      - name: Setup Android SDK & NDK (C/C++)
+        if: inputs.lang == 'c' || inputs.lang == 'cpp'
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & Build-Tools (C/C++)
+        if: inputs.lang == 'c' || inputs.lang == 'cpp'
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/34.0.0" >> $GITHUB_ENV
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar" >> $GITHUB_ENV
+
+      - name: Setup .NET 8 (C#)
         if: inputs.lang == 'cs'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
 
-      - name: Compile C (Verbose)
+      - name: Compile C (Host Smoke Test + Android ARM64)
         if: inputs.lang == 'c'
         run: |
           cd work
+          # 1. Host build untuk smoke test log
           if [ -f CMakeLists.txt ]; then
-            cmake -S . -B build -DCMAKE_VERBOSE_MAKEFILE=ON
-            cmake --build build --verbose
-            cp -r build/* ../out/ || true
+            cmake -S . -B build_host -DCMAKE_VERBOSE_MAKEFILE=ON
+            cmake --build build_host --verbose
           else
-            gcc -v -Wall -Wextra -Iinclude src/*.c -o ../out/app_bin
+            gcc -v -Wall -Wextra -Iinclude src/*.c -o host_bin
           fi
           echo "=== Output Smoke Test ==="
-          if [ -f ../out/app_bin ]; then
-            ../out/app_bin || true
-          elif [ -f build/app_bin ]; then
-            ./build/app_bin || true
-          fi
+          if [ -f build_host/app_bin ]; then ./build_host/app_bin || true
+          elif [ -f host_bin ]; then ./host_bin || true; fi
 
-      - name: Compile C++ (Verbose)
+          # 2. Cross-compile untuk Android arm64-v8a
+          CC_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          INC_FLAG=""
+          [ -d include ] && INC_FLAG="-Iinclude"
+          mkdir -p ../apk_work/lib/arm64-v8a
+          "$CC_ANDROID" -O2 -Wall $INC_FLAG src/*.c -o ../apk_work/lib/arm64-v8a/libappbin.so
+          echo "=== Android Binary Ready ==="
+          ls -lh ../apk_work/lib/arm64-v8a/libappbin.so
+
+      - name: Compile C++ (Host Smoke Test + Android ARM64)
         if: inputs.lang == 'cpp'
         run: |
           cd work
+          # 1. Host build untuk smoke test log
           if [ -f CMakeLists.txt ]; then
-            cmake -S . -B build -DCMAKE_VERBOSE_MAKEFILE=ON
-            cmake --build build --verbose
-            cp -r build/* ../out/ || true
+            cmake -S . -B build_host -DCMAKE_VERBOSE_MAKEFILE=ON
+            cmake --build build_host --verbose
           else
-            g++ -v -std=c++17 -Wall -Wextra src/*.cpp -o ../out/app_bin
+            g++ -v -std=c++17 -Wall -Wextra src/*.cpp -o host_bin
           fi
           echo "=== Output Smoke Test ==="
-          if [ -f ../out/app_bin ]; then
-            ../out/app_bin || true
-          elif [ -f build/app_bin ]; then
-            ./build/app_bin || true
-          fi
+          if [ -f build_host/app_bin ]; then ./build_host/app_bin || true
+          elif [ -f host_bin ]; then ./host_bin || true; fi
+
+          # 2. Cross-compile untuk Android arm64-v8a
+          CXX_ANDROID="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+          INC_FLAG=""
+          [ -d include ] && INC_FLAG="-Iinclude"
+          mkdir -p ../apk_work/lib/arm64-v8a
+          "$CXX_ANDROID" -O2 -std=c++17 -static-libstdc++ -Wall $INC_FLAG src/*.cpp -o ../apk_work/lib/arm64-v8a/libappbin.so
+          echo "=== Android Binary Ready ==="
+          ls -lh ../apk_work/lib/arm64-v8a/libappbin.so
+
+      - name: Package & Sign APK Android (C/C++)
+        if: inputs.lang == 'c' || inputs.lang == 'cpp'
+        run: |
+          set -e
+          PKG="$APP_PKG"
+          PKG_DIR=$(echo "$PKG" | tr '.' '/')
+          NAME="$APP_NAME"
+          SAFE_NAME=$(echo "$NAME" | tr -cd '[:alnum:]_-')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="StudioApp"
+
+          mkdir -p "apk_work/src/$PKG_DIR" apk_work/classes apk_work/dex apk_work/res/values
+
+          cat > apk_work/AndroidManifest.xml << EOF
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="$PKG"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+              <application
+                  android:label="$NAME"
+                  android:extractNativeLibs="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > "apk_work/src/$PKG_DIR/MainActivity.java" << EOF
+          package $PKG;
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.parseColor("#1B1917"));
+                  TextView tv = new TextView(this);
+                  tv.setTextColor(Color.parseColor("#EAE3D9"));
+                  tv.setTypeface(Typeface.MONOSPACE);
+                  tv.setTextSize(13f);
+                  tv.setPadding(36, 48, 36, 48);
+                  tv.setText("Menjalankan $NAME...\\n");
+                  sv.addView(tv);
+                  setContentView(sv);
+
+                  new Thread(() -> {
+                      StringBuilder out = new StringBuilder();
+                      try {
+                          String bin = getApplicationInfo().nativeLibraryDir + "/libappbin.so";
+                          ProcessBuilder pb = new ProcessBuilder(bin);
+                          pb.redirectErrorStream(true);
+                          Process p = pb.start();
+                          BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                          String line;
+                          while ((line = br.readLine()) != null) {
+                              out.append(line).append("\\n");
+                          }
+                          int code = p.waitFor();
+                          out.append("\\n[Exit code: ").append(code).append("]");
+                      } catch (Exception e) {
+                          out.append("\\n[ERROR] ").append(e.getMessage());
+                      }
+                      final String result = out.toString();
+                      runOnUiThread(() -> tv.setText(result));
+                  }).start();
+              }
+          }
+          EOF
+
+          javac -source 8 -target 8 -bootclasspath "$ANDROID_JAR" -d apk_work/classes "apk_work/src/$PKG_DIR/MainActivity.java"
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output apk_work/dex $(find apk_work/classes -name "*.class")
+          "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest apk_work/AndroidManifest.xml -o apk_work/unsigned.apk --auto-add-overlay
+
+          cd apk_work
+          cp dex/classes.dex .
+          zip -u unsigned.apk classes.dex lib/arm64-v8a/libappbin.so
+          "$BUILD_TOOLS/zipalign" -f 4 unsigned.apk aligned.apk
+
+          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=StudioApps,O=ETR,C=ID" > /dev/null 2>&1
+
+          "$BUILD_TOOLS/apksigner" sign --ks debug.keystore --ks-pass pass:android \
+            --key-pass pass:android --out "../out/${SAFE_NAME}.apk" aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose "../out/${SAFE_NAME}.apk"
+          echo "=== APK SIAP ==="
+          ls -lh "../out/${SAFE_NAME}.apk"
 
       - name: Compile C# (Verbose)
         if: inputs.lang == 'cs'
